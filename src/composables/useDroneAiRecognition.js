@@ -130,10 +130,15 @@ export function useDroneAiRecognition(options = {}) {
   }
 
   async function tryShowAlertDetail(ev) {
-    const aiResult = String(ev?.aiResult ?? "").trim();
-    const originalImageUrl = String(
-      ev?.originalImageUrl ?? ev?.imageUrl ?? ev?.image ?? "",
-    ).trim();
+    const plateNumbers = Array.isArray(ev?.plateNumbers)
+      ? ev.plateNumbers.map((item) => String(item ?? "").trim()).filter(Boolean)
+      : null;
+    const aiResult = plateNumbers
+      ? plateNumbers.join(",")
+      : String(ev?.aiResult ?? "").trim();
+    const originalImageUrl = plateNumbers
+      ? String(ev?.originalImageUrl ?? "").trim()
+      : String(ev?.originalImageUrl ?? ev?.imageUrl ?? ev?.image ?? "").trim();
     if (!aiResult && !originalImageUrl) return;
 
     try {
@@ -234,9 +239,14 @@ export function useDroneAiRecognition(options = {}) {
     console.log("[AI识别] 订阅", topic, { sn, droneName: drone?.name });
     mqttService.subscribe(topic, (_actualTopic, data) => {
       if (currentSession !== sessionId) return;
-      const ev = parseDroneAiResultYxMessage(data, { droneName: drone?.name });
-      if (!ev) return;
-      void handleMqttEvent(ev);
+      const events = parseDroneAiResultYxMessage(data, { droneName: drone?.name });
+      if (!events.length) return;
+      void (async () => {
+        for (const ev of events) {
+          if (currentSession !== sessionId) return;
+          await handleMqttEvent(ev);
+        }
+      })();
     });
     activeYxTopic = topic;
   }

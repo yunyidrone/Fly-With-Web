@@ -72,11 +72,18 @@ function parseMqttPayload(msg) {
       : raw;
 }
 
-function formatCsvList(value) {
+function readPlateNumbers(value) {
   if (Array.isArray(value)) {
-    return value.map((item) => String(item ?? "").trim()).filter(Boolean).join(",");
+    return value.map((item) => String(item ?? "").trim()).filter(Boolean);
   }
-  return String(value ?? "").trim();
+  const text = String(value ?? "").trim();
+  return text ? [text] : [];
+}
+
+function readVehicles(payload) {
+  const list = payload?.vehicles ?? payload?.Vehicles;
+  if (!Array.isArray(list)) return [];
+  return list.filter((item) => item && typeof item === "object");
 }
 
 /** ISO（如 2026-09-10T08:00:00Z）转为本地 YYYY-MM-DD HH:mm:ss */
@@ -90,37 +97,52 @@ function formatYxEventTime(value) {
 }
 
 /**
- * yx 无人机 MQTT（drone/{sn}/aiResult-yx）→ 与 normalizeWarnEvent 兼容的结构
+ * yx 无人机 MQTT（drone/{sn}/aiResult-yx）按 vehicles 拆成多条告警。
+ * 每辆车单独一条；同一辆车的多条车牌用逗号拼进 aiResult。
  * @param {unknown} msg
  * @param {{ droneName?: string }} [options]
+ * @returns {Array<ReturnType<typeof normalizeWarnEvent> & { plateNumbers: string[] }>}
  */
 export function parseDroneAiResultYxMessage(msg, options = {}) {
   const payload = parseMqttPayload(msg);
-  if (!payload || typeof payload !== "object") return null;
+  if (!payload || typeof payload !== "object") return [];
 
-  const plateNumbers = formatCsvList(payload.plate_numbers ?? payload.plateNumbers);
-  const croppedImageUrls = formatCsvList(
-    payload.cropped_image_urls ?? payload.croppedImageUrls,
+  const vehicles = readVehicles(payload);
+  if (!vehicles.length) return [];
+
+  const eventId = payload.event_id ?? payload.eventId ?? `yx-${Date.now()}`;
+  const name =
+    String(payload.target_object ?? payload.targetObject ?? "车牌识别").trim() || "车牌识别";
+  const alarmTime = formatYxEventTime(
+    payload.recognized_at ?? payload.recognizedAt ?? payload.timestamp,
   );
-  if (!plateNumbers && !croppedImageUrls) return null;
-
-  const imageUrl = String(
-    payload.initial_image_url ?? payload.initialImageUrl ?? "",
+  const droneName = String(
+    options.droneName ?? payload.device_sn ?? payload.deviceSn ?? "",
   ).trim();
 
-  return normalizeWarnEvent({
-    id: payload.event_id ?? payload.eventId ?? `yx-${Date.now()}`,
-    name: String(payload.target_object ?? payload.targetObject ?? "车牌识别").trim() || "车牌识别",
-    aiResult: plateNumbers,
-    alarmTime: formatYxEventTime(
-      payload.recognized_at ?? payload.recognizedAt ?? payload.timestamp,
-    ),
-    imageUrl,
-    originalImageUrl: croppedImageUrls || imageUrl,
-    longitude: payload.longitude,
-    latitude: payload.latitude,
-    droneName: String(options.droneName ?? payload.device_sn ?? payload.deviceSn ?? "").trim(),
-  });
+  return vehicles
+    .map((vehicle, index) => {
+      const plateNumbers = readPlateNumbers(vehicle.plate_numbers ?? vehicle.plateNumbers);
+      const vehicleImageUrl = String(
+        vehicle.vehicle_image_url ?? vehicle.vehicleImageUrl ?? "",
+      ).trim();
+      if (!plateNumbers.length && !vehicleImageUrl) return null;
+
+      const event = normalizeWarnEvent({
+        id: `${eventId}-${index}`,
+        name,
+        aiResult: plateNumbers.join(","),
+        alarmTime,
+        imageUrl: vehicleImageUrl,
+        originalImageUrl: vehicleImageUrl,
+        longitude: payload.longitude,
+        latitude: payload.latitude,
+        droneName,
+      });
+      if (!event) return null;
+      return { ...event, plateNumbers };
+    })
+    .filter(Boolean);
 }
 
 /**
