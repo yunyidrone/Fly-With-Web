@@ -4,9 +4,7 @@ import { PersonGroupService } from "@/api/personGroup.js";
 import { normalizeWarnDataToFlatEvents } from "@/utils/plan-algorithm-data.js";
 import { mqttService } from "@/utils/mqtt-service.js";
 import {
-  buildDroneAiResultTopic,
   buildDroneAiResultYxTopic,
-  parseDroneAiResultMessage,
   parseDroneAiResultYxMessage,
   resolveDroneSn,
   resolveDroneThirdPartyId,
@@ -78,27 +76,17 @@ export function useDroneAiRecognition(options = {}) {
   const alertDetailVisible = ref(false);
 
   /** @type {string | null} */
-  let activeTopic = null;
-  /** @type {string | null} */
   let activeYxTopic = null;
-  /** @type {string} */
-  let activeThirdPartyId = "";
   let waitingThirdPartyId = false;
   let sessionId = 0;
   let starting = false;
 
   function clearSubscription() {
-    if (activeTopic) {
-      console.log("[AI识别] 取消订阅", activeTopic);
-      mqttService.unsubscribe(activeTopic);
-      activeTopic = null;
-    }
     if (activeYxTopic) {
       console.log("[AI识别] 取消订阅", activeYxTopic);
       mqttService.unsubscribe(activeYxTopic);
       activeYxTopic = null;
     }
-    activeThirdPartyId = "";
     waitingThirdPartyId = false;
   }
 
@@ -130,13 +118,18 @@ export function useDroneAiRecognition(options = {}) {
   }
 
   async function tryShowAlertDetail(ev) {
-    const plateNumbers = Array.isArray(ev?.plateNumbers)
-      ? ev.plateNumbers.map((item) => String(item ?? "").trim()).filter(Boolean)
+    const resultValues = Array.isArray(ev?.plateNumbers)
+      ? ev.plateNumbers
+      : Array.isArray(ev?.faceValues)
+        ? ev.faceValues
+        : null;
+    const normalizedValues = resultValues
+      ? resultValues.map((item) => String(item ?? "").trim()).filter(Boolean)
       : null;
-    const aiResult = plateNumbers
-      ? plateNumbers.join(",")
+    const aiResult = normalizedValues
+      ? normalizedValues.join(",")
       : String(ev?.aiResult ?? "").trim();
-    const originalImageUrl = plateNumbers
+    const originalImageUrl = normalizedValues
       ? String(ev?.originalImageUrl ?? "").trim()
       : String(ev?.originalImageUrl ?? ev?.imageUrl ?? ev?.image ?? "").trim();
     if (!aiResult && !originalImageUrl) return;
@@ -185,28 +178,6 @@ export function useDroneAiRecognition(options = {}) {
     return events;
   }
 
-  function subscribeAiResult(thirdPartyId, currentSession) {
-    if (!thirdPartyId || currentSession !== sessionId) {
-      console.log("[AI识别] 跳过订阅 aiResult", {
-        thirdPartyId,
-        currentSession,
-        sessionId,
-      });
-      return;
-    }
-
-    const topic = buildDroneAiResultTopic(thirdPartyId);
-    console.log("[AI识别] 订阅", topic);
-    mqttService.subscribe(topic, (_actualTopic, data) => {
-      if (currentSession !== sessionId) return;
-      const ev = parseDroneAiResultMessage(data);
-      if (!ev) return;
-      void handleMqttEvent(ev);
-    });
-    activeTopic = topic;
-    activeThirdPartyId = thirdPartyId;
-  }
-
   function subscribeYxAiResult(drone, currentSession) {
     if (currentSession !== sessionId) {
       console.log("[AI识别] 跳过订阅 aiResult-yx", {
@@ -237,7 +208,8 @@ export function useDroneAiRecognition(options = {}) {
     }
 
     console.log("[AI识别] 订阅", topic, { sn, droneName: drone?.name });
-    mqttService.subscribe(topic, (_actualTopic, data) => {
+    mqttService.subscribe(topic, (actualTopic, data) => {
+      console.log("[AI识别] 收到消息", actualTopic, data);
       if (currentSession !== sessionId) return;
       const events = parseDroneAiResultYxMessage(data, { droneName: drone?.name });
       if (!events.length) return;
@@ -269,23 +241,15 @@ export function useDroneAiRecognition(options = {}) {
   }
 
   /**
-   * 有 thirdPartyId 时：先拉告警列表，再订阅 MQTT
+   * 有 thirdPartyId 时只补历史告警列表，实时消息统一走 aiResult-yx。
    * @param {string} thirdPartyId
    * @param {number} currentSession
-   * @param {Record<string, any> | null | undefined} [drone]
    */
-  async function activateWithThirdPartyId(thirdPartyId, currentSession, drone) {
+  async function loadHistoryForThirdParty(thirdPartyId, currentSession) {
     if (!thirdPartyId || currentSession !== sessionId) return;
 
     starting = true;
     try {
-      clearSubscription();
-      waitingThirdPartyId = false;
-
-      void resolvePersonGroupIds().catch((error) => {
-        console.warn("[AI识别] 人脸库 ID 加载失败", error);
-      });
-
       let historyEvents = [];
       try {
         historyEvents = await loadWarningHistory(thirdPartyId);
@@ -299,13 +263,6 @@ export function useDroneAiRecognition(options = {}) {
       if (TEST_ALERT_WITH_FIRST_HISTORY_ITEM && historyEvents[0]) {
         await showAlertDetail(historyEvents[0], alertDetail, alertDetailVisible);
       }
-
-      if (currentSession !== sessionId) return;
-
-      if (!(await ensureMqttReady(currentSession))) return;
-
-      subscribeAiResult(thirdPartyId, currentSession);
-      subscribeYxAiResult(drone, currentSession);
     } finally {
       starting = false;
     }
@@ -328,7 +285,7 @@ export function useDroneAiRecognition(options = {}) {
   }
 
   /**
-   * 打开视频弹窗时绑定：无 thirdPartyId 则先尝试刷新列表；有则先拉告警再订阅
+   * 打开视频弹窗时绑定：人脸和车牌都订阅 aiResult-yx。
    * @param {Record<string, any> | null | undefined} drone
    */
   async function bindDroneStream(drone) {
@@ -340,14 +297,17 @@ export function useDroneAiRecognition(options = {}) {
     const { drone: currentDrone, thirdPartyId } = await resolveDroneWithThirdPartyId(drone, {
       tryRefreshList: true,
     });
+    if (currentSession !== sessionId) return;
 
-    if (!thirdPartyId) {
+    if (thirdPartyId) {
+      waitingThirdPartyId = false;
+      await loadHistoryForThirdParty(thirdPartyId, currentSession);
+    } else {
       waitingThirdPartyId = true;
-      await activateYxStream(currentDrone, currentSession);
-      return;
     }
 
-    await activateWithThirdPartyId(thirdPartyId, currentSession, currentDrone);
+    if (currentSession !== sessionId) return;
+    await activateYxStream(currentDrone, currentSession);
   }
 
   /**
@@ -370,11 +330,8 @@ export function useDroneAiRecognition(options = {}) {
       return;
     }
 
-    if (waitingThirdPartyId || !activeTopic) {
-      await activateWithThirdPartyId(thirdPartyId, sessionId, currentDrone);
-      return;
-    }
-
+    waitingThirdPartyId = false;
+    await loadHistoryForThirdParty(thirdPartyId, sessionId);
     if (!activeYxTopic) {
       await activateYxStream(currentDrone, sessionId);
     }

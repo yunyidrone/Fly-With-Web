@@ -104,7 +104,7 @@ const previewImage = computed(() => {
   if (!d) return "";
 
   const name = String(d?.warnType ?? d?.name ?? d?.type ?? "").trim();
-  const isFaceEvent = name === "人脸" || name.includes("人脸");
+  const isFaceEvent = name === "人" || name === "人脸" || name.includes("人脸");
 
   if (isFaceEvent) {
     return String(d?.originalImageUrl ?? d?.imageUrl ?? d?.image ?? "").trim();

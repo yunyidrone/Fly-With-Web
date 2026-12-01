@@ -2812,9 +2812,9 @@ const handleCarBoxMessage = (topic, data) => {
   const target = findTargetBySn(sn);
   if (!target?.id) return;
 
-  if (resolveTargetType(target) === 3) {
-    console.log("[MQTT Robot]", topic, data);
-  }
+  // if (resolveTargetType(target) === 3) {
+  //   console.log("[MQTT Robot]", topic, data);
+  // }
 
   const mapDeviceId = String(target.id);
   if (sn) {
